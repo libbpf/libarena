@@ -262,14 +262,20 @@ buddy_cache_refill(struct buddy __arena *buddy __arg_arena,
 		   size_t size, int order, bool may_sleep)
 {
 	struct buddy_cache_order __arena *slots = &cache->orders[order];
+	int ret;
 
 	/* Peek without the lock, buddy_transfer_take_batch() rechecks under it. */
 	if (READ_ONCE(buddy->transfer[order].elems) >= BUDDY_CACHE_BATCH_SIZE &&
 	    !buddy_transfer_take_batch(buddy, order, slots))
 		return buddy_cache_pop(cache, order);
 
-	if (buddy_alloc_bulk_nogrow(buddy, size, BUDDY_CACHE_BATCH_ORDER,
-				    (void __arena * __arena *)slots->objects))
+	if (may_sleep)
+		ret = buddy_alloc_bulk_nogrow(buddy, size, BUDDY_CACHE_BATCH_ORDER,
+					      (void __arena * __arena *)slots->objects);
+	else
+		ret = buddy_alloc_bulk_memory(buddy, size, BUDDY_CACHE_BATCH_ORDER,
+					      (void __arena * __arena *)slots->objects, false, false);
+	if (ret)
 		return NULL;
 
 	WRITE_ONCE(slots->elems, BUDDY_CACHE_BATCH_SIZE - 1);
@@ -1122,7 +1128,7 @@ buddy_alloc_memory(struct buddy __arena *buddy __arg_arena, size_t size,
 		return NULL;
 
 	if (buddy_deferred_free_pending(buddy))
-		buddy_deferred_free_complete(buddy, &large_frees);
+		buddy_deferred_free_complete(buddy, may_sleep ? &large_frees : NULL);
 
 	address = (u8 __arena *)buddy_alloc_from_existing_chunks(buddy, order, norder);
 	if (address)
@@ -1131,7 +1137,7 @@ buddy_alloc_memory(struct buddy __arena *buddy __arg_arena, size_t size,
 
 	buddy_unlock(buddy, flags);
 
-	if (large_frees)
+	if (may_sleep && large_frees)
 		buddy_large_data_free(large_frees);
 
 	if (address)
@@ -1263,6 +1269,12 @@ __weak __always_inline
 u64 buddy_alloc_nogrow_internal(struct buddy __arena *buddy __arg_arena, size_t size)
 {
 	return buddy_alloc_common(buddy, size, false, true);
+}
+
+__weak __always_inline
+u64 buddy_alloc_nosleep_internal(struct buddy __arena *buddy __arg_arena, size_t size)
+{
+	return buddy_alloc_common(buddy, size, false, false);
 }
 
 __weak __always_inline
@@ -1599,7 +1611,7 @@ static __always_inline void buddy_deferred_free_complete(struct buddy __arena *b
 		}
 
 		/* Requeue large frees until a context that can release pages. */
-		if (buddy_in_nmi()) {
+		if (!large_frees || buddy_in_nmi()) {
 			buddy_deferred_free_push(buddy, addr, addr);
 			continue;
 		}
@@ -1812,4 +1824,13 @@ __weak int uarena_grow(struct uarena_grow_args *args)
 		return -EINVAL;
 
 	return buddy_grow(args->buddy, args->nr_chunks);
+}
+
+SEC("syscall")
+__weak int uarena_malloc_nosleep(struct uarena_malloc_args *args)
+{
+	arena_subprog_init();
+	args->ptr = buddy_alloc_nosleep_internal(args->buddy, args->size);
+
+	return args->ptr ? 0 : -ENOMEM;
 }
