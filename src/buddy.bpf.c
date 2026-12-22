@@ -357,8 +357,11 @@ buddy_cache_spill(struct buddy __arena *buddy __arg_arena,
 
 	if (ret) {
 		elems = READ_ONCE(slots->elems) - BUDDY_CACHE_BATCH_SIZE;
-		ret = buddy_free_bulk(buddy, (void __arena * __arena *)&slots->objects[elems],
-				      BUDDY_CACHE_BATCH_SIZE);
+		if (may_sleep)
+			ret = buddy_free_bulk(buddy, &slots->objects[elems], BUDDY_CACHE_BATCH_SIZE);
+		else
+			ret = buddy_free_bulk_common(buddy, &slots->objects[elems],
+						     BUDDY_CACHE_BATCH_SIZE, false);
 		if (ret)
 			return ret;
 
@@ -1636,7 +1639,7 @@ static __always_inline int buddy_large_free(struct buddy __arena *buddy __arg_ar
 	unsigned long flags;
 	int ret;
 
-	if (buddy_in_nmi())
+	if (!may_sleep || buddy_in_nmi())
 		return buddy_deferred_free_start(buddy, addr);
 
 	ret = buddy_lock(buddy, flags);
@@ -1692,10 +1695,10 @@ static __always_inline int buddy_free_common(struct buddy __arena *buddy __arg_a
 
 	/* Drain any frees stranded during NMI/lock failure. */
 	if (buddy_deferred_free_pending(buddy))
-		buddy_deferred_free_complete(buddy, &large_frees);
+		buddy_deferred_free_complete(buddy, may_sleep ? &large_frees : NULL);
 
 	buddy_unlock(buddy, flags);
-	if (large_frees)
+	if (may_sleep && large_frees)
 		buddy_large_data_free(large_frees);
 
 	return ret;
@@ -1705,6 +1708,12 @@ __weak __always_inline
 int buddy_free(struct buddy __arena *buddy __arg_arena, void __arena *addr __arg_arena)
 {
 	return buddy_free_common(buddy, addr, true);
+}
+
+__weak __always_inline
+int buddy_free_nosleep(struct buddy __arena *buddy __arg_arena, void __arena *addr __arg_arena)
+{
+	return buddy_free_common(buddy, addr, false);
 }
 
 /*
@@ -1760,10 +1769,10 @@ buddy_free_bulk_common(struct buddy __arena *buddy __arg_arena,
 
 	/* Drain any frees stranded during an NMI/lock failure. */
 	if (buddy_deferred_free_pending(buddy))
-		buddy_deferred_free_complete(buddy, &large_frees);
+		buddy_deferred_free_complete(buddy, may_sleep ? &large_frees : NULL);
 
 	buddy_unlock(buddy, flags);
-	if (large_frees)
+	if (may_sleep && large_frees)
 		buddy_large_data_free(large_frees);
 
 	return 0;
@@ -1850,4 +1859,15 @@ __weak int uarena_malloc_nosleep(struct uarena_malloc_args *args)
 	args->ptr = buddy_alloc_nosleep_internal(args->buddy, args->size);
 
 	return args->ptr ? 0 : -ENOMEM;
+}
+
+SEC("syscall")
+__weak int uarena_free_nosleep(struct uarena_free_args *args)
+{
+	u64 base = (u64)arena_base(&arena);
+
+	if (args->ptr && (args->ptr < base || args->ptr - base >= (1ULL << 32)))
+		return -EINVAL;
+
+	return buddy_free_nosleep(args->buddy, (void __arena *)args->ptr);
 }
