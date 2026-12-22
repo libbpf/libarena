@@ -88,6 +88,9 @@ static u64 size_to_order(size_t size);
 static __always_inline int
 buddy_alloc_bulk_memory(struct buddy __arena *buddy, size_t size, size_t norder,
 			void __arena * __arena *out, bool grow, bool may_sleep);
+static __always_inline int
+buddy_free_bulk_common(struct buddy __arena *buddy, void __arena * __arena *addrs,
+		       size_t naddrs, bool may_sleep);
 static int buddy_free_unlocked(struct buddy __arena *buddy, u64 addr);
 static int buddy_deferred_free_start(struct buddy __arena *buddy, void __arena *addr);
 static bool buddy_deferred_free_pending(struct buddy __arena *buddy);
@@ -333,12 +336,12 @@ static int buddy_cache_get_order(void __arena *addr __arg_arena)
 /*
  * Make room in a full cache by moving its top batch to the shared transfer
  * array, or to the buddy allocator when the array is full or busy, then cache
- * the freed object. Kept out of line so that frees that fit in the cache do not
- * pay for it.
+ * the freed object.
  */
-static __noinline int
-buddy_cache_spill(struct buddy __arena *buddy __arg_arena, struct buddy_cache __arena *cache __arg_arena,
-		  int order, void __arena *addr __arg_arena)
+static __always_inline int
+buddy_cache_spill(struct buddy __arena *buddy __arg_arena,
+		  struct buddy_cache __arena *cache __arg_arena,
+		  int order, void __arena *addr __arg_arena, bool may_sleep)
 {
 	struct buddy_cache_order __arena *slots = &cache->orders[order];
 	u32 elems;
@@ -365,7 +368,8 @@ buddy_cache_spill(struct buddy __arena *buddy __arg_arena, struct buddy_cache __
 	return buddy_cache_push(cache, order, addr);
 }
 
-static __always_inline int buddy_cache_free(struct buddy __arena *buddy __arg_arena, void __arena *addr __arg_arena)
+static __always_inline int buddy_cache_free(struct buddy __arena *buddy __arg_arena,
+					    void __arena *addr __arg_arena, bool may_sleep)
 {
 	struct buddy_cache __arena *cache;
 	int order;
@@ -385,7 +389,7 @@ static __always_inline int buddy_cache_free(struct buddy __arena *buddy __arg_ar
 
 	ret = buddy_cache_push(cache, order, addr);
 	if (ret)
-		ret = buddy_cache_spill(buddy, cache, order, addr);
+		ret = buddy_cache_spill(buddy, cache, order, addr, may_sleep);
 	buddy_cache_exit(cache);
 
 	return ret;
@@ -1625,7 +1629,7 @@ static __always_inline void buddy_deferred_free_complete(struct buddy __arena *b
 }
 
 static __always_inline int buddy_large_free(struct buddy __arena *buddy __arg_arena,
-					   void __arena *addr __arg_arena)
+					   void __arena *addr __arg_arena, bool may_sleep)
 {
 	struct buddy_deferred_free __arena *large_frees = NULL;
 	struct buddy_large_alloc __arena *large, *previous;
@@ -1657,8 +1661,8 @@ static __always_inline int buddy_large_free(struct buddy __arena *buddy __arg_ar
 	return ret;
 }
 
-__weak __always_inline
-int buddy_free(struct buddy __arena *buddy __arg_arena, void __arena *addr __arg_arena)
+static __always_inline int buddy_free_common(struct buddy __arena *buddy __arg_arena,
+					    void __arena *addr __arg_arena, bool may_sleep)
 {
 	struct buddy_deferred_free __arena *large_frees = NULL;
 	unsigned long flags;
@@ -1673,9 +1677,9 @@ int buddy_free(struct buddy __arena *buddy __arg_arena, void __arena *addr __arg
 
 	/* Regular allocations cannot start at their chunk's metadata header. */
 	if (is_large_alloc(addr))
-		return buddy_large_free(buddy, addr);
+		return buddy_large_free(buddy, addr, may_sleep);
 
-	ret = buddy_cache_free(buddy, addr);
+	ret = buddy_cache_free(buddy, addr, may_sleep);
 	if (!ret)
 		return 0;
 
@@ -1697,12 +1701,20 @@ int buddy_free(struct buddy __arena *buddy __arg_arena, void __arena *addr __arg
 	return ret;
 }
 
+__weak __always_inline
+int buddy_free(struct buddy __arena *buddy __arg_arena, void __arena *addr __arg_arena)
+{
+	return buddy_free_common(buddy, addr, true);
+}
+
 /*
  * Reject a NULL buddy or a NULL address array for a nonempty batch with -EINVAL.
  * Valid objects are freed under the buddy lock or deferred on lock failure.
  * Objects that buddy_free_unlocked() rejects are reported there.
  */
-__weak int buddy_free_bulk(struct buddy __arena *buddy __arg_arena, void __arena * __arena *addrs __arg_arena, size_t naddrs)
+static __always_inline int
+buddy_free_bulk_common(struct buddy __arena *buddy __arg_arena,
+		       void __arena * __arena *addrs __arg_arena, size_t naddrs, bool may_sleep)
 {
 	struct buddy_deferred_free __arena *large_frees = NULL;
 	unsigned long flags;
@@ -1726,7 +1738,7 @@ __weak int buddy_free_bulk(struct buddy __arena *buddy __arg_arena, void __arena
 		if (!addr || !is_large_alloc(addr))
 			continue;
 
-		ret = buddy_large_free(buddy, addr);
+		ret = buddy_large_free(buddy, addr, may_sleep);
 		if (ret)
 			return ret;
 	}
@@ -1755,6 +1767,11 @@ __weak int buddy_free_bulk(struct buddy __arena *buddy __arg_arena, void __arena
 		buddy_large_data_free(large_frees);
 
 	return 0;
+}
+
+__weak int buddy_free_bulk(struct buddy __arena *buddy __arg_arena, void __arena * __arena *addrs __arg_arena, size_t naddrs)
+{
+	return buddy_free_bulk_common(buddy, addrs, naddrs, true);
 }
 
 SEC("syscall")
