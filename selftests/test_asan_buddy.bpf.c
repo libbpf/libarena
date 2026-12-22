@@ -295,13 +295,9 @@ __weak int asan_test_buddy_large_alloc(void)
 	if (ret)
 		return ret;
 
-	ret = asan_test_buddy_byte(data, 0, true);
-	if (ret)
-		return ret;
-
-	ret = asan_test_buddy_byte(data, size - 1, true);
-	if (ret)
-		return ret;
+	/* Large frees unmap the pages. Check their ASan shadow. */
+	if (!asan_shadow_set(data) || !asan_shadow_set(data + size - 1))
+		return -EINVAL;
 
 	data = buddy_alloc(&buddy, size);
 	if (!data)
