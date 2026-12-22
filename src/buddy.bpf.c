@@ -85,8 +85,9 @@ static u8 idx_get_order(struct buddy_chunk __arena *chunk, u64 idx);
 static int idx_is_allocated(struct buddy_chunk __arena *chunk, u64 idx, bool *allocated);
 static u64 arena_next_pow2(__u64 n);
 static u64 size_to_order(size_t size);
-static __always_inline void __arena *buddy_alloc_memory(struct buddy __arena *buddy, size_t size,
-					int order, size_t norder, bool grow);
+static __always_inline int
+buddy_alloc_bulk_memory(struct buddy __arena *buddy, size_t size, size_t norder,
+			void __arena * __arena *out, bool grow, bool may_sleep);
 static int buddy_free_unlocked(struct buddy __arena *buddy, u64 addr);
 static int buddy_deferred_free_start(struct buddy __arena *buddy, void __arena *addr);
 static bool buddy_deferred_free_pending(struct buddy __arena *buddy);
@@ -253,12 +254,12 @@ out_unlock:
 
 /*
  * Refill an empty cache from the shared transfer array, or with one trip to the
- * buddy allocator. Kept out of line so that cache hits do not pay for the refill
- * path.
+ * buddy allocator.
  */
-static __noinline void __arena *
-buddy_cache_refill(struct buddy __arena *buddy __arg_arena, struct buddy_cache __arena *cache __arg_arena,
-		   size_t size, int order)
+static __always_inline void __arena *
+buddy_cache_refill(struct buddy __arena *buddy __arg_arena,
+		   struct buddy_cache __arena *cache __arg_arena,
+		   size_t size, int order, bool may_sleep)
 {
 	struct buddy_cache_order __arena *slots = &cache->orders[order];
 
@@ -275,7 +276,9 @@ buddy_cache_refill(struct buddy __arena *buddy __arg_arena, struct buddy_cache _
 	return slots->objects[BUDDY_CACHE_BATCH_SIZE - 1];
 }
 
-static void __arena *buddy_cache_alloc(struct buddy __arena *buddy __arg_arena, size_t size, size_t order)
+static __always_inline void __arena *
+buddy_cache_alloc(struct buddy __arena *buddy __arg_arena, size_t size,
+		  size_t order, bool may_sleep)
 {
 	struct buddy_cache __arena *cache;
 	void __arena *address;
@@ -289,7 +292,7 @@ static void __arena *buddy_cache_alloc(struct buddy __arena *buddy __arg_arena, 
 
 	address = buddy_cache_pop(cache, order);
 	if (!address)
-		address = buddy_cache_refill(buddy, cache, size, order);
+		address = buddy_cache_refill(buddy, cache, size, order, may_sleep);
 
 	buddy_cache_exit(cache);
 
@@ -1095,8 +1098,9 @@ static __always_inline u64 buddy_alloc_from_new_chunk(struct buddy __arena *budd
 	return (u64)address;
 }
 
-static __always_inline void __arena *buddy_alloc_memory(struct buddy __arena *buddy __arg_arena, size_t size,
-		int order, size_t norder, bool grow)
+static __always_inline void __arena *
+buddy_alloc_memory(struct buddy __arena *buddy __arg_arena, size_t size,
+		   int order, size_t norder, bool grow, bool may_sleep)
 {
 	struct buddy_deferred_free __arena *large_frees = NULL;
 	void __arena *address = NULL;
@@ -1198,9 +1202,9 @@ static __always_inline u64 buddy_alloc_large(struct buddy __arena *buddy __arg_a
 	 * Use the internal alloc call directly to avoid loops.
 	 */
 	order = size_to_order(sizeof(*large));
-	address = buddy_cache_alloc(buddy, sizeof(*large), order);
+	address = buddy_cache_alloc(buddy, sizeof(*large), order, true);
 	if (!address)
-		address = buddy_alloc_memory(buddy, sizeof(*large), order, 0, true);
+		address = buddy_alloc_memory(buddy, sizeof(*large), order, 0, true, true);
 
 	if (!address)
 		goto free_data;
@@ -1229,8 +1233,8 @@ free_data:
 	return 0;
 }
 
-__weak __always_inline
-u64 buddy_alloc_internal(struct buddy __arena *buddy __arg_arena, size_t size)
+static __always_inline u64 buddy_alloc_common(struct buddy __arena *buddy __arg_arena,
+					     size_t size, bool grow, bool may_sleep)
 {
 	void __arena *address;
 	int order;
@@ -1238,32 +1242,27 @@ u64 buddy_alloc_internal(struct buddy __arena *buddy __arg_arena, size_t size)
 	if (!buddy)
 		return 0;
 
-	if (size > BUDDY_MAX_ALLOC_BYTES)
+	if (grow && size > BUDDY_MAX_ALLOC_BYTES)
 		return buddy_alloc_large(buddy, size);
 
 	order = size_to_order(size);
-	address = buddy_cache_alloc(buddy, size, order);
+	address = buddy_cache_alloc(buddy, size, order, may_sleep);
 	if (address)
 		return (u64)address;
 
-	return (u64)buddy_alloc_memory(buddy, size, order, 0, true);
+	return (u64)buddy_alloc_memory(buddy, size, order, 0, grow, may_sleep);
+}
+
+__weak __always_inline
+u64 buddy_alloc_internal(struct buddy __arena *buddy __arg_arena, size_t size)
+{
+	return buddy_alloc_common(buddy, size, true, true);
 }
 
 __weak __always_inline
 u64 buddy_alloc_nogrow_internal(struct buddy __arena *buddy __arg_arena, size_t size)
 {
-	void __arena *address;
-	int order;
-
-	if (!buddy)
-		return 0;
-
-	order = size_to_order(size);
-	address = buddy_cache_alloc(buddy, size, order);
-	if (address)
-		return (u64)address;
-
-	return (u64)buddy_alloc_memory(buddy, size, order, 0, false);
+	return buddy_alloc_common(buddy, size, false, true);
 }
 
 __weak __always_inline
@@ -1296,8 +1295,9 @@ int buddy_grow(struct buddy __arena *buddy __arg_arena, size_t nr_chunks)
 	return 0;
 }
 
-static __always_inline int buddy_alloc_bulk_memory(struct buddy __arena *buddy __arg_arena, size_t size, size_t norder,
-				   void __arena * __arena *out __arg_arena, bool grow)
+static __always_inline int
+buddy_alloc_bulk_memory(struct buddy __arena *buddy __arg_arena, size_t size, size_t norder,
+			void __arena * __arena *out __arg_arena, bool grow, bool may_sleep)
 {
 	void __arena *address;
 	unsigned int i, off;
@@ -1313,7 +1313,7 @@ static __always_inline int buddy_alloc_bulk_memory(struct buddy __arena *buddy _
 	 * each object separately so it can later be freed independently.
 	 */
 	order = size_to_order(size);
-	address = buddy_alloc_memory(buddy, size, order, norder, grow);
+	address = buddy_alloc_memory(buddy, size, order, norder, grow, may_sleep);
 	if (!address)
 		return -ENOMEM;
 
@@ -1330,14 +1330,14 @@ __weak
 int buddy_alloc_bulk(struct buddy __arena *buddy __arg_arena, size_t size, size_t norder,
 		void __arena * __arena *out __arg_arena)
 {
-	return buddy_alloc_bulk_memory(buddy, size, norder, out, true);
+	return buddy_alloc_bulk_memory(buddy, size, norder, out, true, true);
 }
 
 __weak
 int buddy_alloc_bulk_nogrow(struct buddy __arena *buddy __arg_arena, size_t size, size_t norder,
 			    void __arena * __arena *out __arg_arena)
 {
-	return buddy_alloc_bulk_memory(buddy, size, norder, out, false);
+	return buddy_alloc_bulk_memory(buddy, size, norder, out, false, true);
 }
 
 /* Keep coalescing off the allocation and deferred-drain frames. */
